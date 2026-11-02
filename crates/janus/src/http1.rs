@@ -45,6 +45,8 @@ pub struct H1Connection<S> {
     io: S,
     buf: BytesMut,
     pub tls_resumed: bool,
+    // whether any byte of the response to the current request has arrived
+    answered: bool,
 }
 
 impl<S> H1Connection<S>
@@ -56,7 +58,15 @@ where
             io,
             buf: BytesMut::with_capacity(16 * 1024),
             tls_resumed,
+            answered: false,
         }
+    }
+
+    /**
+     * Whether the peer has sent any byte since the current request was written.
+     */
+    pub fn answered(&self) -> bool {
+        self.answered
     }
 
     /**
@@ -84,6 +94,7 @@ where
         headers: &[(String, String)],
         body: Option<&[u8]>,
     ) -> Result<()> {
+        self.answered = false;
         let mut head = Vec::with_capacity(1024);
 
         head.extend_from_slice(format!("{} {} HTTP/1.1\r\n", method.as_str(), target).as_bytes());
@@ -245,6 +256,9 @@ where
 
     async fn fill(&mut self) -> Result<usize> {
         let n = self.io.read_buf(&mut self.buf).await?;
+        if n > 0 {
+            self.answered = true;
+        }
         Ok(n)
     }
 

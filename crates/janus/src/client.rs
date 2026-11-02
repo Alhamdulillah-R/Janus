@@ -194,6 +194,14 @@ enum Conn {
     H2(H2Connection),
 }
 
+/**
+ * Why an HTTP/1 exchange failed; `stale` when the connection died before any byte of the response arrived.
+ */
+struct H1Failure {
+    error: Error,
+    stale: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct Pool {
     h2: HashMap<String, H2Connection>,
@@ -397,36 +405,45 @@ impl Client {
         let connect_timeout = request.connect_timeout.or(config.connect_timeout);
         let read_timeout = request.read_timeout.or(config.read_timeout);
 
-        let conn = match self.pooled(&route) {
-            Some(conn) => conn,
-            None => {
-                let connect = self.connect(&route);
-                match connect_timeout {
-                    Some(limit) => tokio::time::timeout(limit, connect)
-                        .await
-                        .map_err(|_| Error::ConnectTimeout(format!("{}:{} after {limit:?}", route.host, route.port)))??,
-                    None => connect.await?,
-                }
-            }
+        let (mut conn, mut reused) = match self.pooled(&route) {
+            Some(conn) => (conn, true),
+            None => (self.open(&route, connect_timeout).await?, false),
         };
 
-        let outgoing = match (upload, &request.body) {
+        let mut outgoing = match (upload, &request.body) {
             (Some(upload), _) => Outgoing::Stream(upload),
             (None, Some(data)) if !data.is_empty() => Outgoing::Bytes(data.clone()),
             (None, _) => Outgoing::Empty,
         };
 
-        let response = match conn {
-            Conn::H2(h2) => {
-                self.inner
-                    .pool
-                    .lock()
-                    .expect("pool lock")
-                    .h2
-                    .insert(route.key.clone(), h2.clone());
-                self.send_h2(&h2, request, outgoing, read_timeout).await?
+        let response = loop {
+            match conn {
+                Conn::H2(h2) => {
+                    self.inner
+                        .pool
+                        .lock()
+                        .expect("pool lock")
+                        .h2
+                        .insert(route.key.clone(), h2.clone());
+                    break self.send_h2(&h2, request, outgoing, read_timeout).await?;
+                }
+                Conn::H1(h1) => {
+                    let replay = if reused { outgoing.replay() } else { None };
+                    match self.send_h1(h1, request, outgoing, &route, read_timeout).await {
+                        Ok(response) => break response,
+                        // the peer closed a pooled connection after the reuse probe passed: like curl and Chrome,
+                        // send once more on a new connection when nothing of the response came back
+                        Err(failure) => match replay {
+                            Some(again) if failure.stale => {
+                                outgoing = again;
+                                conn = self.open(&route, connect_timeout).await?;
+                                reused = false;
+                            }
+                            _ => return Err(failure.error),
+                        },
+                    }
+                }
             }
-            Conn::H1(h1) => self.send_h1(h1, request, outgoing, &route, read_timeout).await?,
         };
 
         if config.cookies {
@@ -482,6 +499,19 @@ impl Client {
             }
         }
         None
+    }
+
+    /**
+     * A new connection for the route within the connect timeout.
+     */
+    async fn open(&self, route: &Route, connect_timeout: Option<Duration>) -> Result<Conn> {
+        let connect = self.connect(route);
+        match connect_timeout {
+            Some(limit) => tokio::time::timeout(limit, connect)
+                .await
+                .map_err(|_| Error::ConnectTimeout(format!("{}:{} after {limit:?}", route.host, route.port)))?,
+            None => connect.await,
+        }
     }
 
     /**
@@ -578,7 +608,7 @@ impl Client {
         outgoing: Outgoing,
         route: &Route,
         read_timeout: Option<Duration>,
-    ) -> Result<StreamResponse> {
+    ) -> std::result::Result<StreamResponse, H1Failure> {
         let mut headers = self.request_headers(request, &outgoing, true);
         let url = &request.url;
         let via_http_proxy = route.scheme == "http" && route.proxy.as_ref().is_some_and(|p| p.kind == ProxyKind::Http);
@@ -595,30 +625,41 @@ impl Client {
             }
         };
 
-        match outgoing {
-            Outgoing::Empty => conn.write_request(&request.method, &target, &headers, None).await?,
-            Outgoing::Bytes(data) => {
-                conn.write_request(&request.method, &target, &headers, Some(&data))
-                    .await?
-            }
-            Outgoing::Stream(mut upload) => {
-                let chunked = upload.length().is_none();
+        let exchanged = async {
+            match outgoing {
+                Outgoing::Empty => conn.write_request(&request.method, &target, &headers, None).await?,
+                Outgoing::Bytes(data) => {
+                    conn.write_request(&request.method, &target, &headers, Some(&data))
+                        .await?
+                }
+                Outgoing::Stream(mut upload) => {
+                    let chunked = upload.length().is_none();
 
-                conn.write_request(&request.method, &target, &headers, None).await?;
-                while let Some(chunk) = upload.next().await? {
-                    conn.write_body_chunk(&chunk, chunked).await?;
+                    conn.write_request(&request.method, &target, &headers, None).await?;
+                    while let Some(chunk) = upload.next().await? {
+                        conn.write_body_chunk(&chunk, chunked).await?;
+                    }
+                    if chunked {
+                        conn.finish_chunked().await?;
+                    }
                 }
-                if chunked {
-                    conn.finish_chunked().await?;
-                }
+            }
+
+            match read_timeout {
+                Some(limit) => tokio::time::timeout(limit, conn.read_head(&request.method))
+                    .await
+                    .map_err(|_| Error::ReadTimeout(format!("no response head from {} within {limit:?}", route.host)))?,
+                None => conn.read_head(&request.method).await,
             }
         }
+        .await;
 
-        let head = match read_timeout {
-            Some(limit) => tokio::time::timeout(limit, conn.read_head(&request.method))
-                .await
-                .map_err(|_| Error::ReadTimeout(format!("no response head from {} within {limit:?}", route.host)))??,
-            None => conn.read_head(&request.method).await?,
+        let head = match exchanged {
+            Ok(head) => head,
+            Err(error) => {
+                let stale = matches!(error, Error::Io(_) | Error::Disconnected(_)) && !conn.answered();
+                return Err(H1Failure { error, stale });
+            }
         };
 
         let closes = headers

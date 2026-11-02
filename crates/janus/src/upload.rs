@@ -105,6 +105,17 @@ pub(crate) enum Outgoing {
 }
 
 impl Outgoing {
+    /**
+     * A copy for sending the request again; a streamed body is consumed while it goes out and has none.
+     */
+    pub(crate) fn replay(&self) -> Option<Outgoing> {
+        match self {
+            Outgoing::Empty => Some(Outgoing::Empty),
+            Outgoing::Bytes(data) => Some(Outgoing::Bytes(data.clone())),
+            Outgoing::Stream(_) => None,
+        }
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         matches!(self, Outgoing::Empty)
     }
